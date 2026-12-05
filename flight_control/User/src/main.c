@@ -93,10 +93,12 @@ int main() {
      * 上电先点亮, 调度器起来后由 ui_task 心跳接管闪烁 */
     GPIO_LED->BSRRH = GPIO_LED_PIN;    /* PC13 低电平 = 亮 */
 
-    // Battery_GPIO_Init();
-    // Battery_ADC_Init();
-    // Battery_Measure_Reset();
-
+    /* 电池: 初始化必须在调度器前 (ADC1 时钟 + EOC 中断 + PC0/PC1)。
+     * 测量节拍在 task_sensor (Battery_Measure_Step, 100ms) —— 只迁了
+     * Step 没迁 Init 会导致 pwr_adc_raw 恒 0、遥测电量恒 0%。 */
+    Battery_GPIO_Init();
+    Battery_ADC_Init();
+    Battery_Measure_Reset();
 
     OLED_GPIO_Init();
     OLED_Init();
