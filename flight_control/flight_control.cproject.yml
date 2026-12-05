@@ -56,33 +56,42 @@ project:
         - file: ./Drivers/BSP/src/mmc5983ma.c
     - group: Middlewares Files
       files:
+        - file: ./Platform/src/platform.c
+        - file: ./Core/src/state_bus.c
+        - file: ./App/src/sensors.c
+        - file: ./App/src/app.c
+        - file: ./App/src/task_control.c
+        - file: ./App/src/task_sensor.c
+        - file: ./App/src/task_comms.c
+        - file: ./App/src/task_ui.c
         - file: ./Middlewares/Algorithm/src/lowpass.c
         - file: ./Middlewares/Algorithm/src/pid.c
         - file: ./Middlewares/Algorithm/src/spatial_math.c
         - file: ./Middlewares/Algorithm/src/ekf_state7.c
         - file: ./Middlewares/Algorithm/src/ekf_core.c
         # - file: ./Middlewares/Algorithm/src/ekf_state6.c
-        - file: ./Middlewares/Modules/src/battery.c
-        - file: ./Middlewares/Modules/src/ble.c
-        - file: ./Middlewares/Modules/src/extra_sensor.c
-        - file: ./Middlewares/Modules/src/flow.c
-        - file: ./Middlewares/Modules/src/gps.c
+        - file: ./Middlewares/Services/src/battery.c
+        - file: ./Middlewares/Protocol/src/ble.c
+        - file: ./Middlewares/Protocol/src/extra_sensor.c
+        - file: ./Middlewares/Protocol/src/flow.c
+        - file: ./Middlewares/Protocol/src/gps.c
         - file: ./Middlewares/Modules/src/calibrate_accel.c
         - file: ./Middlewares/Modules/src/calibrate_mag.c
-        - file: ./Middlewares/Modules/src/fps.c
-        - file: ./Middlewares/Modules/src/key.c
-        - file: ./Middlewares/Modules/src/led.c
-        - file: ./Middlewares/Modules/src/pwm.c
-        - file: ./Middlewares/src/math3d.c
+        - file: ./Middlewares/Services/src/fps.c
+        - file: ./Middlewares/Services/src/key.c
+        - file: ./Middlewares/Services/src/led.c
+        - file: ./Middlewares/Services/src/pwm.c
+        - file: ./Middlewares/UI/src/math3d.c
         - file: ./Middlewares/Modules/src/attitude.c
         - file: ./Middlewares/Modules/src/command.c
         - file: ./Middlewares/Modules/src/control.c
         - file: ./Middlewares/ThirdParty/FreeRTOS-Kernel/portable/GCC/ARM_CM4F/port.c
-        - file: ./Middlewares/ThirdParty/FreeRTOS-Kernel/portable/MemMang/heap_4.c
+        # heap_4.c / timers.c 不参与编译 (源码保留作参考):
+        #   - configSUPPORT_DYNAMIC_ALLOCATION = 0 → 全静态分配, 不需要堆
+        #   - configUSE_TIMERS = 0                 → 不用软件定时器
         - file: ./Middlewares/ThirdParty/FreeRTOS-Kernel/tasks.c
         - file: ./Middlewares/ThirdParty/FreeRTOS-Kernel/queue.c
         - file: ./Middlewares/ThirdParty/FreeRTOS-Kernel/list.c
-        - file: ./Middlewares/ThirdParty/FreeRTOS-Kernel/timers.c
         - file: ./Middlewares/ThirdParty/FreeRTOS-Kernel/event_groups.c
         - file: ./Middlewares/ThirdParty/FreeRTOS-Kernel/stream_buffer.c
         - file: ./Middlewares/UI/src/bmp.c
@@ -98,17 +107,19 @@ project:
 
   add-path:
     - ./User/inc
+    - ./Platform/inc
+    - ./App/inc
+    - ./Core/inc
     - ./Drivers/STM32F4xx_StdPeriph_Driver/inc
     - ./Drivers/CMSIS/Device/STM32F4xx/Include
     - ./Drivers/CMSIS/Device/STM32F4xx/Source/Templates
     - ./Drivers/BSP/inc
-    - ./Middlewares/inc
     - ./Middlewares/Algorithm/inc
     - ./Middlewares/Modules/inc
     - ./Middlewares/Protocol/inc
+    - ./Middlewares/Services/inc
     - ./Middlewares/UI/inc
     - ./Middlewares/ThirdParty/inc
-    - ./Middlewares/display
     - ./Middlewares/ThirdParty/FreeRTOS-Kernel/include
     - ./Middlewares/ThirdParty/FreeRTOS-Kernel/portable/GCC/ARM_CM4F/
 

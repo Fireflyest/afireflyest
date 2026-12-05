@@ -36,24 +36,42 @@ void BLE_Init(uint32_t baudrate) {
 }
 
 uint16_t BLE_ReadData(uint8_t* data) {
-    uint16_t size = bleRxIndexUart1;
+    uint16_t size;
+    uint32_t primask;
+
+    /* 与 ExtraSensor_ReadData 同款保护:
+     * 若不关中断, memcpy 期间 USART1 ISR 更新索引会被随后的清零丢掉 */
+    primask = __get_PRIMASK();
+    __disable_irq();
+
+    size = bleRxIndexUart1;
     if (size > 0) {
         memcpy(data, bleRxBuffer, size);
         data[size] = '\0'; // Null-terminate the string
+        bleRxIndexUart1 = 0;
     }
     bleRxStatusUart1 = BLE_RX_STATE_IDLE;
-    bleRxIndexUart1 = 0;
+
+    __set_PRIMASK(primask);
     return size;
 }
 
+/**
+ * @brief 非阻塞发送: DMA 忙则直接丢弃本帧
+ *
+ * 原实现是 `for(timeout=0xFFFF; DMA busy; );` 忙等 —— 32 字节 @115200
+ * 单包 2.78ms, 4 个遥测包在同一帧触发时合计阻塞约 8.3ms,
+ * 超过 200Hz 主循环 5ms 预算 (重构前就是最大的抖动源)。
+ *
+ * 遥测本身是尽力而为的: 丢一帧无害, 阻塞控制环有害。
+ */
 void BLE_WriteData(uint8_t* data, uint16_t size) {
+    uint16_t sendLen;
+
     if (size == 0) return;
+    if (DMA_GetCmdStatus(DMA2_Stream7) != DISABLE) return;   /* 忙: 丢弃 */
 
-    uint16_t timeout;
-    for (timeout = 0xFFFF;DMA_GetCmdStatus(DMA2_Stream7) != DISABLE && timeout > 0; timeout--) ;
-    if (timeout == 0) return;
-
-    uint16_t sendLen = (size > BLE_TX_BUFFER_SIZE) ? BLE_TX_BUFFER_SIZE : size;
+    sendLen = (size > BLE_TX_BUFFER_SIZE) ? BLE_TX_BUFFER_SIZE : size;
 
     memcpy(bleTxBuffer, data, sendLen);
 

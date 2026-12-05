@@ -24,9 +24,12 @@
 #include "calibrate_accel.h"
 #include "calibrate_mag.h"
 #include "ekf_core.h"
+#include "gps.h"          /* GPS_GetSnapshot — 跨任务快照 (comms 唯一写者) */
+#include "flow.h"          /* Flow_GetSnapshot — 跨任务快照 (comms 唯一写者) */
 #include "lowpass.h"
 #include "persistence.h"
 #include "spatial_math.h"
+#include "state_bus.h"      /* 传感器快照 (见文件内"原始数据缓冲"注释) */
 
 /* ========================================================================== */
 /*  配置                                                                       */
@@ -36,6 +39,8 @@
 #define ALIGN_IMU_SAMPLES 3
 
 #define ATTITUDE_EKF_BARO 1
+#define ATTITUDE_EKF_GPS 1
+#define ATTITUDE_EKF_OPTFLOW 1
 
 /** @brief 是否启用磁力计 (0=禁用, 1=启用) */
 #define ATTITUDE_USE_MAG 1
@@ -43,17 +48,25 @@
 /**
  * @brief 磁力计走完整校准链路 (0=加载/应用/自动采集生效, 1=跳过用裸数据)
  *
- * 当前 =0: 回到 Calib_Mag 球面校准路线 (0x1C 触发, min/max 硬铁+软铁,
- * 不需要精确角度, 转到各轴极值即可)。轴映射修正 [+x,−y,+z] 在解析处,
- * 独立于校准 (bias/scale 对角补偿修不了轴交换/镜像)。
+ * 当前 =1: 临时去掉校准 — 忽略 Flash 旧校准 (可能来自坏读数时代)、
+ * 开机不自动采集、Step 2b 不应用补偿, mag_current 全程裸数据直通;
+ * 0x1C 仍可手动采集并存 Flash, 只是不应用。对准期 mag_ref 不再等
+ * is_valid (裸数据 norm 在 20~100µT 窗口内才标定, 否则每帧重试)。
+ * 轴映射修正 [+x,−y,+z] 在解析处, 独立于校准
+ * (bias/scale 对角补偿修不了轴交换/镜像)。
  */
-#define MAG_USE_RAW 0
+#define MAG_USE_RAW 1
 
 /* ========================================================================== */
 /*  常量                                                                       */
 /* ========================================================================== */
 
 static const float deg2rad = 0.01745329f;
+
+/* 陀螺仪 LSB→rad/s。编译期折叠为单个常量, 消掉 Attitude_Update 里
+ * 3 条 vdiv.f32 (各 14 周期)。原式 x/16.4f*deg2rad 是两次舍入,
+ * 改后一次, 差异约 1 ULP — 对陀螺仪换算可忽略。 */
+static const float gyro_lsb_to_rad = 0.01745329f / 16.4f;
 static const float g = 9.80665f;
 static const float still_threshold = 0.08f * deg2rad; /* 静止判定门限 */
 
@@ -80,13 +93,13 @@ static float align_sum_gx, align_sum_gy, align_sum_gz;
 static float align_sum_mx, align_sum_my, align_sum_mz;
 
 /* ========================================================================== */
-/*  原始数据缓冲 (由 DMA/中断写入)                                              */
+/*  传感器原始数据缓冲                                                          */
+/*                                                                           */
+/*  ★ 这里曾经直接定义 imu_rx_buf / mag_rx_buf / altitude_rx / temperature_rx */
+/*    并由 main.c 跨模块写入 —— 拆成任务后 main 不复存在, 且 ui_task 会并发   */
+/*    读取这些值造成撕裂。现已统一走 StateBus (单写者 + 临界区快照),          */
+/*    本模块只在 Attitude_Update() 开头取一次快照。                            */
 /* ========================================================================== */
-
-uint8_t imu_rx_buf[14];
-uint8_t mag_rx_buf[6];
-float altitude_rx;
-float temperature_rx;
 
 /* ========================================================================== */
 /*  传感器数据 (校准后, 内部使用)                                                */
@@ -397,20 +410,26 @@ void Attitude_Init(sm_vec3_t accel_bias, sm_vec3_t accel_scale, float init_altit
 
 void Attitude_Update(float dt) {
     /* ================================================================== */
+    /*  Step 0: 取传感器快照 (一次临界区, 保证本帧内数据一致)              */
+    /* ================================================================== */
+    sensor_sample_t sens;
+    StateBus_GetSensor(&sens);
+
+    /* ================================================================== */
     /*  Step 1: 解析原始数据                                                */
     /* ================================================================== */
 
-    accel_current[0] = (int16_t)((imu_rx_buf[0] << 8) | imu_rx_buf[1]) / 2048.0f;
-    accel_current[1] = (int16_t)((imu_rx_buf[2] << 8) | imu_rx_buf[3]) / 2048.0f;
-    accel_current[2] = (int16_t)((imu_rx_buf[4] << 8) | imu_rx_buf[5]) / 2048.0f;
+    accel_current[0] = (int16_t)((sens.imu[0] << 8) | sens.imu[1]) / 2048.0f;
+    accel_current[1] = (int16_t)((sens.imu[2] << 8) | sens.imu[3]) / 2048.0f;
+    accel_current[2] = (int16_t)((sens.imu[4] << 8) | sens.imu[5]) / 2048.0f;
 
-    gyro_current[0] = ((int16_t)((imu_rx_buf[6] << 8) | imu_rx_buf[7])) / 16.4f * deg2rad;
-    gyro_current[1] = ((int16_t)((imu_rx_buf[8] << 8) | imu_rx_buf[9])) / 16.4f * deg2rad;
-    gyro_current[2] = ((int16_t)((imu_rx_buf[10] << 8) | imu_rx_buf[11])) / 16.4f * deg2rad;
+    gyro_current[0] = ((int16_t)((sens.imu[6] << 8) | sens.imu[7])) * gyro_lsb_to_rad;
+    gyro_current[1] = ((int16_t)((sens.imu[8] << 8) | sens.imu[9])) * gyro_lsb_to_rad;
+    gyro_current[2] = ((int16_t)((sens.imu[10] << 8) | sens.imu[11])) * gyro_lsb_to_rad;
 
-    int16_t mag_raw_x = (int16_t)((mag_rx_buf[1] << 8) | mag_rx_buf[0]);
-    int16_t mag_raw_y = (int16_t)((mag_rx_buf[3] << 8) | mag_rx_buf[2]);
-    int16_t mag_raw_z = (int16_t)((mag_rx_buf[5] << 8) | mag_rx_buf[4]);
+    int16_t mag_raw_x = (int16_t)((sens.mag[1] << 8) | sens.mag[0]);
+    int16_t mag_raw_y = (int16_t)((sens.mag[3] << 8) | sens.mag[2]);
+    int16_t mag_raw_z = (int16_t)((sens.mag[5] << 8) | sens.mag[4]);
 
     /* 灵敏度 0.0244141 µT/LSB (16-bit, 4096 LSB/G, 1G=100µT);
      * 历史 bug: 曾用 0.244141 (按 1G=1000µT 算错, 大 10 倍)。
@@ -495,8 +514,12 @@ void Attitude_Update(float dt) {
         gyro_current[1],
         gyro_current[2]};
 
-    LowPass_Update(&altitude_filter, altitude_rx);
-    imu_timestamp_us += (uint64_t)(dt * 1e6f);
+    LowPass_Update(&altitude_filter, sens.altitude);
+    /* (uint64_t)(float) 走 __aeabi_f2ulz 软件双精度 —— 这是 200Hz
+     * 硬实时路径上最后一处软件浮点 (内部 f2d+dmul+d2uiz 链)。
+     * dt 已在调用方钳到 (0, 0.1] → dt*1e6 ≤ 100000, uint32 足够;
+     * float→u32 是硬件 VCVT.U32.F32, 拓宽到 u64 为寄存器对加法。 */
+    imu_timestamp_us += (uint32_t)(dt * 1e6f);
 
     /* ================================================================== */
     /*  Step 4: 对准阶段                                                    */
@@ -610,8 +633,19 @@ void Attitude_Update(float dt) {
     ekf_update_gravity(&ekf, &imu_pkt);
 
 #if ATTITUDE_USE_MAG
-    /* ---- 磁力计更新 (修正 yaw) ---- */
-    {
+    /* ---- 磁力计更新 (修正 yaw) ----
+     * 只在新样本到达时送 EKF: SetMag 仅于轮询出数时调用
+     * (周期 ~25~30ms ≈ 33~40Hz), 而本函数 200Hz — 同一份数据会
+     * 连续 5~6 帧直送。重复量测 = 同一噪声实现被当多次独立观测
+     * → P 虚假压缩 (过度自信) → 真实 yaw 变化反被 χ² 门控拒绝;
+     * 与气压计 baroDiv 是同一个坑。那里 ODR 固定、分频即可; 这里
+     * 出数周期受轮询状态机抖动影响, 固定分频相位必错开、残留偶发
+     * 重复, 故用字节比对做"一样本一更新"。副作用: 相邻两样本恰好
+     * 同值时跳过后者 — 欠自信方向, 无害 (静止时新息本就≈0)。 */
+    static uint8_t s_magPrev[6];
+    if (memcmp(s_magPrev, sens.mag, sizeof(s_magPrev)) != 0) {
+        memcpy(s_magPrev, sens.mag, sizeof(s_magPrev));
+
         ekf_mag_t mag_pkt;
         mag_pkt.header.timestamp_us = imu_timestamp_us;
         mag_pkt.header.status = EKF_SENSOR_VALID;
@@ -635,8 +669,121 @@ void Attitude_Update(float dt) {
             baro_pkt.header.timestamp_us = imu_timestamp_us;
             baro_pkt.header.status = EKF_SENSOR_VALID;
             baro_pkt.altitude = altitude_filter.output;
-            baro_pkt.temperature = temperature_rx;
+            baro_pkt.temperature = sens.temperature;
             ekf_update_baro(&ekf, &baro_pkt);
+        }
+    }
+#endif
+
+#ifdef ATTITUDE_EKF_GPS
+    /* ---- GPS 更新 (水平位置/速度 + 绝对高度, 1~10Hz) ----
+     * 快照: GPS_GetSnapshot 自带临界区 (comms_task 是 GPS 唯一写者,
+     * UI 已在跨任务用同一 API), 不经 StateBus 转一手。
+     * 防重复 (同 mag/baro 原则): 位置字段没变 = 非新测量 → 不送。
+     * GSV/GSA 等非位置语句、信号丢失后的冻结数据都不触发更新。 */
+    {
+        static gps_data_t s_gpsSnap;   /* ~260B: 放 .bss 不压 control 栈 */
+        static ekf_gps_t s_gpsPrev;
+        static uint8_t s_gpsSeen = 0;
+        ekf_gps_t gp;
+
+        GPS_GetSnapshot(&s_gpsSnap);
+        /* 无 GGA 高度则 z 观测退化为常数 (alt_m 恒 0) → 会与气压计
+         * 打架, 整体不送 */
+        if (s_gpsSnap.has_alt) {
+            memset(&gp, 0, sizeof(gp));
+            gp.lat_udeg     = s_gpsSnap.lat_udeg;
+            gp.lon_udeg     = s_gpsSnap.lon_udeg;
+            gp.altitude_msl = s_gpsSnap.alt_m;
+            gp.hdop         = s_gpsSnap.hdop;
+            gp.num_sats     = s_gpsSnap.sats_used;
+
+            /* fix_type 按 EKF 约定 0..6 映射; <3 或卫星 <6 由 EKF 门控拒 */
+            if (s_gpsSnap.pos_valid && s_gpsSnap.fix_mode == 3u) {
+                gp.fix_type = 3;                        /* 3D        */
+                if (s_gpsSnap.fix_quality == 2u)      gp.fix_type = 4; /* DGPS     */
+                else if (s_gpsSnap.fix_quality == 5u) gp.fix_type = 5; /* RTK 浮点 */
+                else if (s_gpsSnap.fix_quality == 4u) gp.fix_type = 6; /* RTK 固定 */
+            } else if (s_gpsSnap.pos_valid && s_gpsSnap.fix_mode == 2u) {
+                gp.fix_type = 2;                        /* 2D: 如实上报, EKF 拒 */
+            }
+
+            /* RMC 地速 + 航迹向 (真北) → NED 地速 */
+            if (s_gpsSnap.has_speed && s_gpsSnap.has_course) {
+                float crs = s_gpsSnap.course_deg * deg2rad;
+                gp.vel_north = s_gpsSnap.speed_mps * cosf(crs);
+                gp.vel_east  = s_gpsSnap.speed_mps * sinf(crs);
+            } else {
+                gp.vel_acc = 1.0e3f; /* 无速度字段: 巨 R 使速度更新等效空转 */
+            }
+
+            /* header 在比较之后才填 — timestamp 每帧都变, 进比较会失效 */
+            if (!s_gpsSeen || memcmp(&gp, &s_gpsPrev, sizeof(gp)) != 0) {
+                s_gpsPrev = gp;
+                s_gpsSeen = 1;
+                gp.header.timestamp_us = imu_timestamp_us;
+                gp.header.status = EKF_SENSOR_VALID;
+                ekf_update_gps(&ekf, &gp);
+            }
+        }
+    }
+#endif
+
+#ifdef ATTITUDE_EKF_OPTFLOW
+    /* ---- 光流更新 (机体系水平速度, ~50Hz) ----
+     * 快照: Flow_GetSnapshot 自带临界区 (comms_task 是光流唯一写者)。
+     * 防重复: seq 自增回绕 — 新帧才送, 50Hz 帧在 200Hz 控制循环
+     * 下不会被重复喂 (同 mag/baro 原则)。
+     * 换算 (flow.h 关键语义): 线位移 = flow_rad × distance_m,
+     * 速度 = 位移 / integration_us; 轴向 机体前→flow_y+, 右→flow_x-。
+     * valid==0 (无位移) 按零速送 (ZUPT); valid==2 (被拒) 丢弃。
+     * 已知局限: 机体转动在下视镜头上产生的伪流未做陀螺补偿
+     * (integrated_*gyro 留 0), 大转动时靠 χ² 门控拒绝 ——
+     * 高机动下的水平速度短期漂移是本版接受的代价。 */
+    {
+        static flow_data_t s_flowSnap;
+        static uint8_t s_flowSeq;
+        static uint8_t s_flowSeen = 0;
+        uint8_t isNew;
+
+        Flow_GetSnapshot(&s_flowSnap);
+        isNew = !s_flowSeen || s_flowSnap.seq != s_flowSeq;
+        if (isNew) {
+            s_flowSeq = s_flowSnap.seq;
+            s_flowSeen = 1;
+        }
+
+        if (isNew && s_flowSnap.link_ok &&
+            s_flowSnap.status != FLOW_STATUS_LASER_LOST &&
+            s_flowSnap.quality >= 50u &&
+            s_flowSnap.distance_m > 0.0f &&
+            s_flowSnap.valid <= 1u) {
+
+            float dt = (float)s_flowSnap.integration_us * 1e-6f;
+            float dist = s_flowSnap.distance_m;
+            float vx = 0.0f, vy = 0.0f;
+
+            if (dt > 0.001f && dt < 0.1f &&
+                isfinite(s_flowSnap.flow_x_rad) &&
+                isfinite(s_flowSnap.flow_y_rad)) {
+                if (s_flowSnap.valid == 1u) {
+                    vx =  s_flowSnap.flow_y_rad * dist / dt;
+                    vy = -s_flowSnap.flow_x_rad * dist / dt;
+                }
+
+                if (isfinite(vx) && isfinite(vy)) {
+                    ekf_optflow_t fl;
+                    memset(&fl, 0, sizeof(fl));
+                    fl.velocity_x = vx;
+                    fl.velocity_y = vy;
+                    fl.distance_m = dist;
+                    fl.quality    = s_flowSnap.quality;
+                    /* integrated_x/ygyro: 旋转补偿预留, 本版留 0 (见上) */
+                    fl.header.timestamp_us = imu_timestamp_us;
+                    fl.header.status       = EKF_SENSOR_VALID;
+                    ekf_update_optflow(&ekf, &fl);
+                }
+            }
         }
     }
 #endif

@@ -46,9 +46,14 @@ void HardFault_Handler(void);
 void MemManage_Handler(void);
 void BusFault_Handler(void);
 void UsageFault_Handler(void);
-void SVC_Handler(void);
+/* ★ naked + 直接跳转: FreeRTOS 的 vPortSVCHandler/xPortPendSVHandler 是
+ * naked 函数, 靠 lr 中的 EXC_RETURN 决定异常返回时出栈 32B 还是 104B 帧。
+ * 若用普通 C 函数包装 (push/bl/pop), bl 会把 lr 覆盖成返回地址, 导致按
+ * 错误的帧长度出栈 → 读到垃圾 xPSR(T=0) → INVSTATE → HardFault 死循环。
+ * 症状: 所有任务都不用 FPU 时正常, 任一任务首次执行浮点指令立即冻结。 */
+void SVC_Handler(void) __attribute__((naked));
 void DebugMon_Handler(void);
-void PendSV_Handler(void);
+void PendSV_Handler(void) __attribute__((naked));
 void SysTick_Handler(void);
 
 void USART1_IRQHandler(void);

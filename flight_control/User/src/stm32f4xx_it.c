@@ -120,7 +120,9 @@ void UsageFault_Handler(void)
   */
 void SVC_Handler(void)
 {
-  // vPortSVCHandler();
+  /* naked: 不生成 push/pop, 直接 b 过去, 保持 lr = EXC_RETURN 不被破坏。
+   * vPortSVCHandler 内部 ldmia 恢复首任务现场后 bx lr 完成异常返回。 */
+  __asm volatile ("b vPortSVCHandler");
 }
 
 /**
@@ -139,7 +141,15 @@ void DebugMon_Handler(void)
   */
 void PendSV_Handler(void)
 {
-  // xPortPendSVHandler();
+  /* ★ 关键: 必须 naked + b 直接跳转, 不能用普通 C 函数调用。
+   * xPortPendSVHandler 是 naked, 用 stmdb {r4-r11, lr} 把 lr(EXC_RETURN)
+   * 存进任务栈、恢复时 ldmia 取回再 bx lr 做异常返回。
+   * 若此处 push{lr}/bl/pop{pc}: bl 会把 lr 改成返回地址 0x800c58f, 存进
+   * 任务栈的就不是 EXC_RETURN; 恢复后经 pop{pc} 弹出的是"被切走的旧任务"
+   * 的 EXC_RETURN。新旧任务帧长度不一致时 (用过 FPU=104B / 没用过=32B)
+   * 按错误长度出栈 → 垃圾 xPSR(T=0) → INVSTATE → PC=0 → 全系统冻结。
+   * 优先级由内核设为最低, 因此不会打断任何 ISR。 */
+  __asm volatile ("b xPortPendSVHandler");
 }
 
 /**
@@ -149,8 +159,10 @@ void PendSV_Handler(void)
   */
 void SysTick_Handler(void)
 {
+    /* FreeRTOS 的 1ms 时基 (必须, 否则 vTaskDelayUntil 不走) */
+    xPortSysTickHandler();
+    /* 项目自己的毫秒计数, 全工程 (GPS/光流/按键/窗口) 都在用 */
     systemTick++;
-    // xPortSysTickHandler();
 }
 
 /******************************************************************************/
@@ -269,12 +281,9 @@ void ADC_IRQHandler(void)
 }
 
 
-void TIM4_IRQHandler(void) {
-    if (TIM_GetITStatus(TIM4, TIM_IT_Update) != RESET) {
-        TIM_ClearITPendingBit(TIM4, TIM_IT_Update);
-        ControlMotor_Loop();
-    }
-}
+/* TIM4_IRQHandler 已移至 App/src/app.c —— 它是控制心跳 (TIM4 ISR →
+ * 任务通知 → control_task), 与任务调度强相关, 所以归 App 而非外设 ISR 列表。
+ * 原实现调用 ControlMotor_Loop(), 是 control0.c 时代的残留 (TIM4 从未使能)。 */
 
 void TIM2_IRQHandler(void) {
     if (TIM_GetITStatus(TIM2, TIM_IT_Update) != RESET) {

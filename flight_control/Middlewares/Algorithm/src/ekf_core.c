@@ -615,29 +615,33 @@ void ekf_noise_params_init_default(ekf_noise_params_t* p) {
 }
 
 void ekf_gps_to_ned(const ekf_gps_origin_t* origin,
-                    double lat,
-                    double lon,
+                    int32_t lat_udeg,
+                    int32_t lon_udeg,
                     float alt,
                     ekf_vec3_t* ned) {
-    /* 小角度近似，距原点 10 km 内精度 < 1 m */
-    const double R = 6371000.0;
-    double dlat = (lat - origin->lat0) * (double)M_PI_F / 180.0;
-    double dlon = (lon - origin->lon0) * (double)M_PI_F / 180.0;
-    double cos_lat0 = cos(origin->lat0 * (double)M_PI_F / 180.0);
+    /* 小角度近似，距原点 10 km 内精度 < 1 m
+     * 坐标用 int32 微度: 整数相减精确, 差值转 float 缩放,
+     * 全程硬件浮点 — M4 无双精度 FPU, double 走软件仿真
+     * (单次慢 50~100 倍), 且绝对角度 float 化会量化 0.2m。
+     * |差值| < 2^24 µdeg (±16.7°) 内 float 表示仍精确。 */
+    const float M_PER_UDEG = M_PI_F * 6371000.0f / 180.0f / 1.0e6f;
+    float dlat = (float)(lat_udeg - origin->lat0_udeg);
+    float dlon = (float)(lon_udeg - origin->lon0_udeg);
+    float cos_lat0 = cosf((float)origin->lat0_udeg * M_PI_F / 180.0f / 1.0e6f);
 
-    ned->x = (float)(dlat * R);            /* N */
-    ned->y = (float)(dlon * R * cos_lat0); /* E */
+    ned->x = dlat * M_PER_UDEG;            /* N */
+    ned->y = dlon * M_PER_UDEG * cos_lat0; /* E */
     ned->z = -(alt - origin->alt0);        /* D = -alt */
 }
 
 void ekf_gps_origin_init(ekf_gps_origin_t* origin,
-                         double lat,
-                         double lon,
+                         int32_t lat_udeg,
+                         int32_t lon_udeg,
                          float alt) {
     if (origin->initialized)
         return;
-    origin->lat0 = lat;
-    origin->lon0 = lon;
+    origin->lat0_udeg = lat_udeg;
+    origin->lon0_udeg = lon_udeg;
     origin->alt0 = alt;
     origin->initialized = 1;
 }
@@ -956,13 +960,20 @@ void ekf_update_gps(ekf_t* ekf, const ekf_gps_t* gps) {
     /* 首次有效 GPS → 初始化原点 */
     if (!ekf->gps_origin.initialized) {
         ekf_gps_origin_init(&ekf->gps_origin,
-                            gps->latitude, gps->longitude, gps->altitude_msl);
+                            gps->lat_udeg, gps->lon_udeg, gps->altitude_msl);
+        /* 高度基准对齐: GPS 原点 z=0 定义在首 Fix, 而 state.pos.z
+         * 属于气压计参考系 (开机标签, 如 -50m)。不对齐则 y_pos.z
+         * 恒为两系常数差 → 3 维位置新息 χ² 永久超限 → GPS 全部位
+         * 置更新被拒 (z 的大偏差把 x/y 一起拖死)。
+         * 平移 alt0 += pos.z → 首 Fix 处 p_ned.z == pos.z,
+         * 之后 GPS 只提供高度变化量, 还能顺带纠正气压计零漂。 */
+        ekf->gps_origin.alt0 += ekf->state.pos.z;
     }
 
     /* WGS-84 → NED */
     ekf_vec3_t p_ned;
     ekf_gps_to_ned(&ekf->gps_origin,
-                   gps->latitude, gps->longitude, gps->altitude_msl,
+                   gps->lat_udeg, gps->lon_udeg, gps->altitude_msl,
                    &p_ned);
 
     /* ---- 位置更新 (3 维) ---- */
@@ -983,22 +994,26 @@ void ekf_update_gps(ekf_t* ekf, const ekf_gps_t* gps) {
 
     ekf_do_update(ekf, 3, y_pos, &H_pos[0][0], &R_pos[0][0]);
 
-    /* ---- 速度更新 (3 维) ---- */
-    float y_vel[3] = {
+    /* ---- 速度更新 (2 维: 北/东) ----
+     * NMEA RMC 只有地速+航迹向, 无垂直速度 (vel_down 恒 0)。若按
+     * 3 维送, 爬降时 y_z = -vel.z 会: (1) 把 vel.z 拉向 0 与气压计
+     * 打架; (2) χ² 是 3 维联合门控, 垂直假新息会把正确的水平速度
+     * 一起拒掉 (2 m/s 爬升时 d2 即超限)。垂直速度由 IMU 积分 +
+     * 气压计位置观测约束, 不缺这路量测。vel_down 字段保留给未来
+     * 有垂直速度的源 (如 UBX NAV-PVT)。 */
+    float y_vel[2] = {
         gps->vel_north - ekf->state.vel.x,
-        gps->vel_east - ekf->state.vel.y,
-        gps->vel_down - ekf->state.vel.z};
+        gps->vel_east - ekf->state.vel.y};
 
-    float H_vel[3][15];
+    float H_vel[2][15];
     memset(H_vel, 0, sizeof(H_vel));
-    H_vel[0][3] = H_vel[1][4] = H_vel[2][5] = 1.0f;
+    H_vel[0][3] = H_vel[1][4] = 1.0f;
 
     float rv = gps->vel_acc > 0.01f ? gps->vel_acc : ekf->noise.gps_vel_noise;
-    float R_vel[3][3] = {{rv * rv, 0, 0},
-                         {0, rv * rv, 0},
-                         {0, 0, rv * rv}};
+    float R_vel[2][2] = {{rv * rv, 0},
+                         {0, rv * rv}};
 
-    ekf_do_update(ekf, 3, y_vel, &H_vel[0][0], &R_vel[0][0]);
+    ekf_do_update(ekf, 2, y_vel, &H_vel[0][0], &R_vel[0][0]);
 }
 
 void ekf_update_baro(ekf_t* ekf, const ekf_baro_t* baro) {

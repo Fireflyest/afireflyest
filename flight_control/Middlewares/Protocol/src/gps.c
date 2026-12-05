@@ -1,5 +1,6 @@
 #include "gps.h"
 #include "fps.h"
+#include "platform.h"
 
 #include <string.h>
 #include <stdio.h>
@@ -776,6 +777,35 @@ void GPS_Update(void)
 const gps_data_t *GPS_Get(void)
 {
     return &s_gps;
+}
+
+void GPS_GetSnapshot(gps_data_t *out)
+{
+    uint32_t pm;
+
+    if (out == NULL) {
+        return;
+    }
+    /* GPS 由 comms_task 写, 遥测/UI 在别的任务读 → 必须保护 */
+    pm = Platform_CritEnter();
+    *out = s_gps;
+    Platform_CritExit(pm);
+}
+
+void GPS_BaudNext(void)
+{
+    static const uint32_t table[] = { 115200u, 38400u, 9600u };
+    const uint32_t cur = GPS_GetBaudrate();
+    uint8_t next = 0u;
+    uint8_t i;
+
+    for (i = 0u; i < (uint8_t)(sizeof(table) / sizeof(table[0])); i++) {
+        if (table[i] == cur) {
+            next = (uint8_t)((i + 1u) % (uint8_t)(sizeof(table) / sizeof(table[0])));
+            break;
+        }
+    }
+    GPS_SetBaudrate(table[next]);
 }
 
 uint8_t GPS_LinkOk(void)

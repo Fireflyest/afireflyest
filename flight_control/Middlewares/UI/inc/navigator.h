@@ -6,9 +6,6 @@
 #include "stm32f4xx.h"
 #include "ui.h"
 
-#include "icm20948.h"
-#include "bmp280.h"
-
 #include "attitude.h"
 #include "fps.h"
 #include "battery.h"
@@ -27,6 +24,7 @@
 #define WINDOW_MAGDBG            9
 #define WINDOW_FLOW              10
 #define WINDOW_GPS               11
+#define WINDOW_COMPASS           12   /* 三轴罗盘: 校对磁力计方向 */
 
 extern UI_Logger logWindow;
 

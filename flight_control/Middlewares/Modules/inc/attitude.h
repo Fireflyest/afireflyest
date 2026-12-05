@@ -19,10 +19,9 @@
 #include <stdint.h>
 #include "spatial_math.h"
 
-extern uint8_t imu_rx_buf[14];
-extern uint8_t mag_rx_buf[6];
-extern float altitude_rx;
-extern float temperature_rx;
+/* 传感器原始数据已改由 StateBus 提供 (state_bus.h)。
+ * 本模块在 Attitude_Update() 开头取一次快照, 不再暴露可变全局 ——
+ * 否则 ui_task 读取时会与 control_task 写入并发撕裂。 */
 
 /**
  * @brief 初始化姿态模块

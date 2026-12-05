@@ -314,18 +314,25 @@ typedef struct {
  *
  * 采样率: 通常 1-10 Hz
  *
- * 注意: latitude 和 longitude 使用 double 类型以保证经纬度精度。
- *       在 STM32 上 double 为 64 位，要求 8 字节对齐。
- *       请勿对本结构体使用 #pragma pack(1)。
+ * 注意: 坐标用 int32 微度 (1e-6°, 与 gps_data_t 同格式)。
+ *       绝对经纬度若存 float 只有 ~7.2 位有效数字 (31.23° 处
+ *       量化 0.2m, 且 lat-lat0 相减灾难性抵消) — 这是原设计
+ *       用 double 的原因; 但 M4 无双精度 FPU, double 走软件
+ *       仿真 (单次慢 50~100 倍)。int32 微度整数相减精确无损
+ *       (NMEA 源本就 1e-6°), 差值转 float 后全程硬件浮点 —
+ *       精度不低于 double, 零软件浮点。
+ *       结构含 uint64 时间戳, 需 8 字节对齐, 勿 pack(1)。
  */
 typedef struct {
     ekf_sensor_header_t header; /**< 公共头部: 时间戳 + 有效性    */
-    double latitude;            /**< 纬度 (°, WGS-84)             */
-    double longitude;           /**< 经度 (°, WGS-84)             */
+    int32_t lat_udeg;           /**< 纬度 (µdeg = 1e-6°, WGS-84)  */
+    int32_t lon_udeg;           /**< 经度 (µdeg = 1e-6°, WGS-84)  */
     float altitude_msl;         /**< 海拔高度 (m, WGS-84)         */
     float vel_north;            /**< 北向地面速度 (m/s)           */
     float vel_east;             /**< 东向地面速度 (m/s)           */
-    float vel_down;             /**< 垂直速度 (m/s, 向下为正)     */
+    float vel_down;             /**< 垂直速度 (m/s, 向下为正)。当前
+                                 *   更新路径不使用 — NMEA 无此量,
+                                 *   留给 UBX NAV-PVT 等有垂直速度的源 */
     float horiz_acc;            /**< 水平位置精度 (m, 1σ)         */
     float vert_acc;             /**< 垂直位置精度 (m, 1σ)         */
     float vel_acc;              /**< 速度精度 (m/s, 1σ)           */
@@ -444,12 +451,12 @@ void ekf_noise_params_init_default(ekf_noise_params_t* params);
  * 第一次收到有效 GPS 数据时，将当前位置设为原点 (lat0, lon0, alt0)。
  * 后续 GPS 数据均相对于此原点转换为 NED 局部坐标。
  *
- * 注意: lat0 和 lon0 使用 double 类型。
- *       请勿对本结构体使用 #pragma pack(1) (8 字节对齐要求)。
+ * 注意: 坐标用 int32 微度 (同 ekf_gps_t: 整数相减精确,
+ *       无 double 软件仿真开销)。
  */
 typedef struct {
-    double lat0;         /**< 原点纬度 (°)    */
-    double lon0;         /**< 原点经度 (°)    */
+    int32_t lat0_udeg;   /**< 原点纬度 (µdeg)    */
+    int32_t lon0_udeg;   /**< 原点经度 (µdeg)    */
     float alt0;          /**< 原点海拔 (m)    */
     uint8_t initialized; /**< 是否已初始化原点 */
 } ekf_gps_origin_t;
@@ -458,12 +465,12 @@ typedef struct {
  * @brief WGS-84 GPS 坐标转换为 NED 局部平面坐标
  *
  * @param[in]  origin GPS 原点参考
- * @param[in]  lat    当前纬度 (°)
- * @param[in]  lon    当前经度 (°)
+ * @param[in]  lat_udeg  当前纬度 (µdeg = 1e-6°)
+ * @param[in]  lon_udeg  当前经度 (µdeg = 1e-6°)
  * @param[in]  alt    当前海拔 (m)
  * @param[out] ned    输出 NED 位置 (m): [N, E, D]
  *
- * 转换公式 (小角度近似):
+ * 转换公式 (小角度近似, µdeg 整数相减后转 float 缩放):
  *   N = (lat - lat0) * π/180 * R_earth
  *   E = (lon - lon0) * π/180 * R_earth * cos(lat0 * π/180)
  *   D = -(alt - alt0)
@@ -472,8 +479,8 @@ typedef struct {
  * 精度: 距原点 10 km 内误差 < 1 m
  */
 void ekf_gps_to_ned(const ekf_gps_origin_t* origin,
-                    double lat,
-                    double lon,
+                    int32_t lat_udeg,
+                    int32_t lon_udeg,
                     float alt,
                     ekf_vec3_t* ned);
 
@@ -483,13 +490,13 @@ void ekf_gps_to_ned(const ekf_gps_origin_t* origin,
  * 第一次调用时记录当前位置为原点，后续调用无效。
  *
  * @param[out] origin GPS 原点结构体
- * @param[in]  lat    原点纬度 (°)
- * @param[in]  lon    原点经度 (°)
+ * @param[in]  lat_udeg  原点纬度 (µdeg = 1e-6°)
+ * @param[in]  lon_udeg  原点经度 (µdeg = 1e-6°)
  * @param[in]  alt    原点海拔 (m)
  */
 void ekf_gps_origin_init(ekf_gps_origin_t* origin,
-                         double lat,
-                         double lon,
+                         int32_t lat_udeg,
+                         int32_t lon_udeg,
                          float alt);
 
 /* ========================================================================== */

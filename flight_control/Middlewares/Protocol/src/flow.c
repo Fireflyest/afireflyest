@@ -1,5 +1,6 @@
 #include "flow.h"
 #include "fps.h"
+#include "platform.h"
 
 #include <math.h>
 #include <string.h>
@@ -237,6 +238,19 @@ void Flow_Update(void)
 const flow_data_t *Flow_Get(void)
 {
     return &s_flow;
+}
+
+void Flow_GetSnapshot(flow_data_t *out)
+{
+    uint32_t pm;
+
+    if (out == NULL) {
+        return;
+    }
+    /* 光流由 comms_task 写 (Flow_FeedBytes/Flow_Update), UI 在别的任务读 */
+    pm = Platform_CritEnter();
+    *out = s_flow;
+    Platform_CritExit(pm);
 }
 
 uint8_t Flow_LinkOk(void)

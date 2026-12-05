@@ -82,6 +82,10 @@ void Flow_FeedBytes(const uint8_t *data, uint16_t len);
 void Flow_Update(void);
 
 const flow_data_t *Flow_Get(void);
+
+/* 临界区快照 — 跨任务读取必须用这个 (光流由 comms_task 写, UI 读) */
+void Flow_GetSnapshot(flow_data_t *out);
+
 uint8_t Flow_LinkOk(void);
 
 /* 航位推算累积位置 (m), 供 WINDOW_FLOW 显示 */

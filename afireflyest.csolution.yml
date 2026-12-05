@@ -32,7 +32,15 @@ solution:
   build-types:
     - type: Debug
       debug: on
-      optimize: none
+      # csolution 的 optimize 枚举只有 balanced/size/speed/debug/none, 没有 -O1。
+      # 按官方文档 (YML-Input-Format #misc) 用 build-types 的 misc 注入 -O1:
+      #   - 必须在 build-types 层, 若放 project 层会排在 optimize 之前被覆盖
+      #   - 必须不写 optimize, 否则生成 -O0 且排在 misc 之后 (GCC 取最后一个 -O)
+      # 依据: 控制环 -O0 实测 avg 4.35ms / max 5.13ms, 已超 200Hz 的 5ms 周期。
+      misc:
+        - for-compiler: GCC
+          C-CPP:
+            - "-O1"
 
     - type: Release
       debug: off

@@ -39,11 +39,14 @@
 #define MMC_CTRL0_AUTO_SR_EN (1u << 5)
 #define MMC_CTRL0_OTP_READ (1u << 6)
 
-/* CTRL1 位 */
+/* CTRL1 位 (RevA 手册 P15: bit7=SW_RST, bit6:5=保留, bit4:3=Y/Z-inhibit
+ * 为【两个位】, bit2=X-inhibit, bit1:0=BW; 与 SparkFun 官方库一致)。
+ * 历史 bug: X 曾写成 bit3、YZ 只写了 bit4 一个位 — 两者都错位。
+ * 这两个宏当前无调用点, 属潜伏错误; Init/SetBandwidth 直写整字节不受影响 */
 #define MMC_CTRL1_BW0 (1u << 0)
 #define MMC_CTRL1_BW1 (1u << 1)
-#define MMC_CTRL1_X_INHIBIT (1u << 3)
-#define MMC_CTRL1_YZ_INHIBIT_L (1u << 4)
+#define MMC_CTRL1_X_INHIBIT (1u << 2)
+#define MMC_CTRL1_YZ_INHIBIT (3u << 3)
 #define MMC_CTRL1_SW_RST (1u << 7)
 
 /* CTRL2 位 */

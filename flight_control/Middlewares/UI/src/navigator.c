@@ -1,6 +1,8 @@
 #include "navigator.h"
 #include "flow.h"
 #include "gps.h"
+#include "state_bus.h"      /* 传感器/控制/诊断快照 */
+#include "platform.h"       /* Platform_CritEnter/Exit — UI 侧数据取样用 */
 #include <string.h>
 #include <math.h>
 
@@ -18,6 +20,7 @@ static void UI_MagDbg_Draw(UI_Widget* widget);
 static void UI_Battery_Draw(UI_Widget* widget);
 static void UI_Flow_Draw(UI_Widget* widget);
 static void UI_Gps_Draw(UI_Widget* widget);
+static void UI_Compass_Draw(UI_Widget* widget);
 
 static UI_Window mpuWindow;
 static UI_Window pidWindow;
@@ -30,10 +33,16 @@ static UI_Window cubeWindow;
 static UI_Window batteryWindow;
 static UI_Window flowWindow;
 static UI_Window gpsWindow;
+static UI_Window compassWindow;
 
 
 void Window_Init(void) {
-    widgets[WINDOW_NONE] = (UI_Widget*)&logWindow;
+    /* 罗盘页同时充当默认页 (WINDOW_NONE): 上电直接看方向校对,
+     * 短按仍沿 NONE→IMU→...→NONE 链切换。 */
+    UI_Window_Init(&compassWindow, 0, 0, 128, 64);
+    compassWindow.base.draw = UI_Compass_Draw;
+    widgets[WINDOW_COMPASS] = (UI_Widget*)&compassWindow;
+    widgets[WINDOW_NONE] = (UI_Widget*)&compassWindow;
     currentWindow = WINDOW_NONE;
 
     UI_Window_Init(&mpuWindow, 0, 0, 128, 64);
@@ -102,6 +111,61 @@ void Window_Render(void) {
     GFX_Update();
 }
 
+/* ── 三轴罗盘: 每轴一个指南针, 用于校对磁力计方向 ──
+ * 每个罗盘画磁场在“垂直于该轴的平面”上的投影方向:
+ *   X 罗盘 → YZ 平面    Y 罗盘 → ZX 平面    Z 罗盘 → XY 平面
+ * 旋转板子时看哪个罗盘转、转向是否符合右手系, 即可核对轴映射与符号
+ * (历史上轴映射出过错: 现为 [+x, −y, +z])。
+ * 指针不走三角函数: 用两分量归一化直接算端点, 省 sqrt/atan2 开销。 */
+static void UI_Compass_Draw(UI_Widget* widget) {
+    float m[3];
+    {
+        /* 与 control_task 并发读 attitude → 取样期加临界区 */
+        uint32_t pm = Platform_CritEnter();
+        Attitude_GetMag(m);
+        Platform_CritExit(pm);
+    }
+
+    static const char* lbl[3] = {"X", "Y", "Z"};
+    static const int   cxs[3] = {21, 64, 107};
+    const int ox = widget->x, oy = widget->y;
+    const int cy = oy + 26, r = 16;
+
+    for (int i = 0; i < 3; i++) {
+        /* 平面内两分量 = 轴 i 的 (i+1, i+2) 分量, 循环序 (X→Y,Z) (Y→Z,X) (Z→X,Y) */
+        float u = m[(i + 1) % 3];
+        float v = m[(i + 2) % 3];
+        float n = sqrtf(u * u + v * v);
+        int cx = ox + cxs[i];
+
+        GFX_DrawString(cx - 3, oy, lbl[i], GFX_COLOR_WHITE);
+        GFX_DrawCircle(cx, cy, r, GFX_COLOR_WHITE);
+
+        if (n > 1e-6f) {
+            float k = (float)r / n;
+            int nx = cx + (int)(u * k + (u >= 0.0f ? 0.5f : -0.5f));
+            int ny = cy - (int)(v * k + (v >= 0.0f ? 0.5f : -0.5f));
+            GFX_DrawLine(cx, cy, nx, ny, GFX_COLOR_WHITE);
+            GFX_DrawPixel(cx, cy, GFX_COLOR_WHITE);   /* 轴心 */
+        }
+
+        float ang = atan2f(v, u) * (180.0f / 3.14159265f);
+        if (ang < 0.0f) ang += 360.0f;
+        char s[8];
+        snprintf(s, sizeof(s), "%3d", (int)(ang + 0.5f));
+        GFX_DrawString(cx - 9, oy + 47, s, GFX_COLOR_WHITE);
+    }
+
+    /* 底部: 原始三轴分量 (µT)。校对轴映射用 —— X/Y 罗盘共用 m_z,
+     * 若两者同时跳变而 Z 不动, 即为 m_z 跳变/过零, 从这里一眼判定。 */
+    char raw[32];
+    int ix = (int)(m[0] + (m[0] >= 0.0f ? 0.5f : -0.5f));
+    int iy = (int)(m[1] + (m[1] >= 0.0f ? 0.5f : -0.5f));
+    int iz = (int)(m[2] + (m[2] >= 0.0f ? 0.5f : -0.5f));
+    snprintf(raw, sizeof(raw), "X%+4d Y%+4d Z%+4d", ix, iy, iz);
+    GFX_DrawString(ox + 4, oy + 56, raw, GFX_COLOR_WHITE);
+}
+
 
 void UI_IMU_Draw(UI_Widget* widget) {
     char line[40];
@@ -110,12 +174,29 @@ void UI_IMU_Draw(UI_Widget* widget) {
     int lh = 10; // 行高，根据字体调整
 
     sm_vec3_t accel, gyro, mag;
+    sensor_sample_t sens;
+    float magNorm, magRefNorm;
+    float temperature, altitude;
+    uint32_t critPm;
+
+    /* ── 数据获取: 一次性临界区 ──────────────────────────────────────
+     * 本 draw 跑在 ui_task (prio 1), 而这些数据由 control_task (prio 4)
+     * 写入 —— 高优先级随时会抢占低优先级, 分多次读会撕裂。
+     * 取完立即释放, 后面的 snprintf / GFX 全在锁外 (GFX 含 OLED 忙等)。 */
+    critPm = Platform_CritEnter();
     Attitude_GetAccel(accel);
     Attitude_GetGyro(gyro);
     Attitude_GetMag(mag);
+    magNorm    = Attitude_MagFieldNorm();
+    magRefNorm = Attitude_MagRefNorm();
+    StateBus_GetSensor(&sens);
+    temperature = sens.temperature;
+    altitude    = sens.altitude;
+    Platform_CritExit(critPm);
 
-    int16_t tempRaw = (int16_t)((imu_rx_buf[12] << 8) | imu_rx_buf[13]);
+    int16_t tempRaw = (int16_t)((sens.imu[12] << 8) | sens.imu[13]);
     float tempC = (float)tempRaw / 333.87f + 21.0f;
+    (void)tempC;
 
     snprintf(line, sizeof(line), "AX %6d GX %6d", (int)(accel[0] * 10), (int)(gyro[0] * 10));
     GFX_DrawString(x, y + 0 * lh, line, GFX_COLOR_WHITE);
@@ -131,8 +212,8 @@ void UI_IMU_Draw(UI_Widget* widget) {
 
     /* N = 实测磁场模长, E = 参考磁场模长 (都应 25~65µT) */
     snprintf(line, sizeof(line), "MZ %5d N%3d E%3d", (int)mag[2],
-             (int)(Attitude_MagFieldNorm() + 0.5f),
-             (int)(Attitude_MagRefNorm() + 0.5f));
+             (int)(magNorm + 0.5f),
+             (int)(magRefNorm + 0.5f));
     GFX_DrawString(x, y + 4 * lh, line, GFX_COLOR_WHITE);
 
     // {
@@ -149,11 +230,11 @@ void UI_IMU_Draw(UI_Widget* widget) {
 
 
     {
-        float at = temperature_rx < 0.0f ? -temperature_rx : temperature_rx;
+        float at = temperature < 0.0f ? -temperature : temperature;
         int t_i = (int)at;
         int t_d = (int)(at * 10.0f) % 10;
 
-        float aa = altitude_rx < 0.0f ? -altitude_rx : altitude_rx;
+        float aa = altitude < 0.0f ? -altitude : altitude;
         int a_i = (int)aa;
         int a_d = (int)(aa * 10.0f) % 10;
         snprintf(line, sizeof(line), "%3d.%1d %3d.%1dm", t_i, t_d, a_i, a_d);
@@ -168,8 +249,13 @@ void UI_Cube_Draw(UI_Widget* widget) {
 
     Quaternion q;
     sm_quat_t current_quat;
-    Attitude_GetQuat(current_quat);
-    
+    {
+        /* 四元数是 16 字节多字段拷贝, 与 control_task 并发读会撕裂 */
+        uint32_t pm = Platform_CritEnter();
+        Attitude_GetQuat(current_quat);
+        Platform_CritExit(pm);
+    }
+
     q.w = current_quat[0];
     q.x = current_quat[1];
     q.y = current_quat[2];
@@ -286,9 +372,12 @@ void UI_Cube_Draw(UI_Widget* widget) {
      * 旋转测试: 转90°/180° 看分量变化, 定位轴向映射错误还是硬铁偏置 */
     {
         uint32_t mok, mrej;
-        Attitude_MagStats(&mok, &mrej);
         float iv[3] = {0.0f, 0.0f, 0.0f};
+        /* 与 control_task 并发读 attitude → 取样期加临界区 */
+        uint32_t pm = Platform_CritEnter();
+        Attitude_MagStats(&mok, &mrej);
         Attitude_MagInnovVec(iv);
+        Platform_CritExit(pm);
         int x = (int)iv[0], y = (int)iv[1], z = (int)iv[2];
         if (x > 99) x = 99;  if (x < -99) x = -99;
         if (y > 99) y = 99;  if (y < -99) y = -99;
@@ -315,8 +404,14 @@ void UI_Pid_Draw(UI_Widget* widget) {
 
     // 获取当前误差
     sm_vec3_t gyro;
-    Attitude_GetGyro(gyro);
-    float gx = gyro[0], gy = gyro[1], gz = gyro[2];
+    float gx, gy, gz;
+    {
+        /* 12 字节多字段拷贝, 与 control_task 并发读会撕裂 */
+        uint32_t pm = Platform_CritEnter();
+        Attitude_GetGyro(gyro);
+        Platform_CritExit(pm);
+    }
+    gx = gyro[0]; gy = gyro[1]; gz = gyro[2];
     float errors[3] = {
         (rateSetRoll - gx), 
         (rateSetPitch - gy), 
@@ -401,9 +496,14 @@ void UI_MagDbg_Draw(UI_Widget* widget) {
     int lh = 10;
 
     float m[3], p[3], d[3];
-    Attitude_GetMag(m);
-    Attitude_MagPredicted(p);
-    Attitude_MagInnovEma(d);
+    {
+        /* 三组 3-float 拷贝, 取样期加临界区保证同一帧内自洽 */
+        uint32_t pm = Platform_CritEnter();
+        Attitude_GetMag(m);
+        Attitude_MagPredicted(p);
+        Attitude_MagInnovEma(d);
+        Platform_CritExit(pm);
+    }
 
     int mi[3], pi[3], di[3];
     for (int i = 0; i < 3; i++) {
@@ -422,10 +522,20 @@ void UI_MagDbg_Draw(UI_Widget* widget) {
     GFX_DrawString(x, y + 2 * lh, line, GFX_COLOR_WHITE);
 
     uint32_t mok, mrej;
-    Attitude_MagStats(&mok, &mrej);
-    int n = (int)(Attitude_MagFieldNorm() + 0.5f);
-    int e = (int)(Attitude_MagRefNorm() + 0.5f);
-    int q = (int)(Attitude_MagInnovPp() + 0.5f);
+    float magN, magE, magQ, yawDeg;
+    {
+        /* 与 control_task 并发读 attitude → 取样期加临界区 */
+        uint32_t pm = Platform_CritEnter();
+        Attitude_MagStats(&mok, &mrej);
+        magN = Attitude_MagFieldNorm();
+        magE = Attitude_MagRefNorm();
+        magQ = Attitude_MagInnovPp();
+        yawDeg = Attitude_YawUnwrapped();
+        Platform_CritExit(pm);
+    }
+    int n = (int)(magN + 0.5f);
+    int e = (int)(magE + 0.5f);
+    int q = (int)(magQ + 0.5f);
     if (n < 0) n = 0;  if (n > 999) n = 999;
     if (e < 0) e = 0;  if (e > 999) e = 999;
     if (q < 0) q = 0;  if (q > 999) q = 999;
@@ -441,16 +551,21 @@ void UI_MagDbg_Draw(UI_Widget* widget) {
     } else {
         snprintf(rbuf, sizeof(rbuf), "%u", (unsigned)mrej);
     }
-    int wdeg = (int)(Attitude_YawUnwrapped() +
-                     (Attitude_YawUnwrapped() < 0 ? -0.5f : 0.5f));
-    snprintf(line, sizeof(line), "R%-5s W%+5d", rbuf, wdeg);
+    {
+        int wdeg = (int)(yawDeg + (yawDeg < 0.0f ? -0.5f : 0.5f));
+        snprintf(line, sizeof(line), "R%-5s W%+5d", rbuf, wdeg);
+    }
     GFX_DrawString(x, y + 4 * lh, line, GFX_COLOR_WHITE);
 
     /* 对准状态: A=att_state(0对准中/1已对准) n=IMU好帧 m=磁场好帧
      * C0 时判卡点: n 不涨→在动; m 不涨→磁数据模长出界; A1 但 C0→对准走了兕底 */
     uint8_t astate;
     int acnt, amcnt;
-    Attitude_AlignStats(&astate, &acnt, &amcnt);
+    {
+        uint32_t pm = Platform_CritEnter();
+        Attitude_AlignStats(&astate, &acnt, &amcnt);
+        Platform_CritExit(pm);
+    }
     snprintf(line, sizeof(line), "A%d n%3d m%3d", astate, acnt, amcnt);
     GFX_DrawString(x, y + 5 * lh, line, GFX_COLOR_WHITE);
 }
@@ -596,7 +711,10 @@ static void UI_Flow_Draw(UI_Widget* widget)
 {
     char line[32];
     char s1[12], s2[12];
-    const flow_data_t *f = Flow_Get();
+    /* 光流由 comms_task 写 → 快照读取, 避免与解析并发撕裂 */
+    flow_data_t flowSnap;
+    Flow_GetSnapshot(&flowSnap);
+    const flow_data_t *f = &flowSnap;
 
     const int x = widget->x + 2;
     const int y = widget->y + 2;
@@ -749,7 +867,10 @@ static void UI_Gps_Draw(UI_Widget* widget)
 {
     char line[24];
     char b1[16], b2[16];
-    const gps_data_t *g = GPS_Get();
+    /* GPS 由 comms_task 写 → 快照读取 */
+    gps_data_t gpsSnap;
+    GPS_GetSnapshot(&gpsSnap);
+    const gps_data_t *g = &gpsSnap;
     const int x = widget->x + 2;
     const int y = widget->y;    /* 8 行 × 8px = 64, 正好占满 */
     const int lh = 8;

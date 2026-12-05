@@ -107,6 +107,13 @@ void GFX_FillRect(int x, int y, int w, int h, GFX_Color color) {
     }
 }
 
+/* 此前只有头文件声明、无实现, 罗盘页首次用到。
+ * 直接委托给本文件既有的 drawCircle2D (GFX3D_DrawSphere 同款),
+ * 不另写一套圆算法 —— 避免两套实现并存、且后者未验证。 */
+void GFX_DrawCircle(int x0, int y0, int r, GFX_Color color) {
+    drawCircle2D(x0, y0, r, color);
+}
+
 void GFX_DrawChar(int x, int y, char c, GFX_Color color) {
     if (c < ' ' || c > '~') return;
     c -= ' ';

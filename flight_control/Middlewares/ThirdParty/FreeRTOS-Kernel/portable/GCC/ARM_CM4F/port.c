@@ -216,9 +216,17 @@ StackType_t * pxPortInitialiseStack( StackType_t * pxTopOfStack,
     pxTopOfStack--;
     *pxTopOfStack = ( StackType_t ) portTASK_RETURN_ADDRESS;             /* LR */
 
-    /* Save code space by skipping register initialisation. */
-    pxTopOfStack -= 5;                            /* R12, R3, R2 and R1. */
+    /* 原设计: "Save code space by skipping register initialisation."
+     * 跳过 R12/R3/R2/R1 与 R11..R4 的初始化, 让它们保留 memset 的 0xa5。
+     * ★ 实测该 0xa5 会混入硬件异常帧 (CFSR=INVSTATE, framePC=0,
+     *   R1/R2/R12=0xa5a5a5a5), 故改为显式清零。
+     * 布局 (高→低): xPSR, PC, LR, R12, R3, R2, R1, R0, EXC_RETURN, R11..R4 */
+    pxTopOfStack -= 5;                            /* 落在 R0 位置 */
     *pxTopOfStack = ( StackType_t ) pvParameters; /* R0 */
+    *( pxTopOfStack + 1 ) = 0;                    /* R1 */
+    *( pxTopOfStack + 2 ) = 0;                    /* R2 */
+    *( pxTopOfStack + 3 ) = 0;                    /* R3 */
+    *( pxTopOfStack + 4 ) = 0;                    /* R12 */
 
     /* A save method is being used that requires each task to maintain its
      * own exec return value. */
@@ -226,6 +234,14 @@ StackType_t * pxPortInitialiseStack( StackType_t * pxTopOfStack,
     *pxTopOfStack = portINITIAL_EXC_RETURN;
 
     pxTopOfStack -= 8; /* R11, R10, R9, R8, R7, R6, R5 and R4. */
+    *( pxTopOfStack + 0 ) = 0;                    /* R4 */
+    *( pxTopOfStack + 1 ) = 0;                    /* R5 */
+    *( pxTopOfStack + 2 ) = 0;                    /* R6 */
+    *( pxTopOfStack + 3 ) = 0;                    /* R7 */
+    *( pxTopOfStack + 4 ) = 0;                    /* R8 */
+    *( pxTopOfStack + 5 ) = 0;                    /* R9 */
+    *( pxTopOfStack + 6 ) = 0;                    /* R10 */
+    *( pxTopOfStack + 7 ) = 0;                    /* R11 */
 
     return pxTopOfStack;
 }

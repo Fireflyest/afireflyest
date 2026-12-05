@@ -342,8 +342,11 @@ bmp580_err_t BMP580_ReadData(bmp580_dev_t* dev, bmp580_data_t* data) {
 
     data->raw_temp = raw_temp;
     data->raw_press = (int32_t)raw_press;
-    data->temperature_deg = (float)(raw_temp / 65536.0);
-    data->pressure_pa = (float)(raw_press / 64.0);
+    /* 后缀 f: 否则 65536.0/64.0 是 double 字面量 → 100Hz 路径走软件双精度。
+     * 换成 float 后结果逐位一致: 24 位 raw 值 float 精确表示,
+     * 除以 2 的幂无舍入。 */
+    data->temperature_deg = (float)(raw_temp / 65536.0f);
+    data->pressure_pa = (float)(raw_press / 64.0f);
 
     return BMP580_OK;
 }

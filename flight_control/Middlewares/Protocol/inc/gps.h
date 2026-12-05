@@ -113,6 +113,12 @@ uint32_t GPS_GetBaudrate(void);
 void GPS_Update(void);
 
 const gps_data_t *GPS_Get(void);
+
+/* 临界区快照 — 跨任务读取必须用这个 (GPS 由 comms_task 写, UI/遥测读) */
+void GPS_GetSnapshot(gps_data_t *out);
+
+/* 波特率扫描: 115200 → 38400 → 9600 (WINDOW_GPS 内短按) */
+void GPS_BaudNext(void);
 uint8_t GPS_LinkOk(void);
 
 /* "NO" / "2D" / "3D" (GSA 模式; 无 GSA 时按 GGA 质量退化判断) */

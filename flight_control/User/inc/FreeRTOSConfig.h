@@ -215,7 +215,12 @@
  * FreeRTOS/source/timers.c source file must be included in the build if
  * configUSE_TIMERS is set to 1.  Default to 0 if left undefined.  See
  * https://www.freertos.org/RTOS-software-timer.html. */
-#define configUSE_TIMERS                1
+/* ★ 本工程设为 0 (不用软件定时器):
+ *   若为 1, 内核会创建 Timer Task, 而下面 configTIMER_TASK_PRIORITY 默认是
+ *   configMAX_PRIORITIES - 1 —— 最高优先级, 会压过 control_task。
+ *   本项目的周期调度靠硬件 TIM4 + 任务通知 / vTaskDelayUntil,
+ *   不需要软件定时器, 直接关掉以消除该隐患。 */
+#define configUSE_TIMERS                0
 
 /* configTIMER_TASK_PRIORITY sets the priority used by the timer task.  Only
  * used if configUSE_TIMERS is set to 1.  The timer task is a standard FreeRTOS
@@ -274,7 +279,11 @@
  * memory in the build.  Set to 0 to exclude the ability to create dynamically
  * allocated objects from the build.  Defaults to 1 if left undefined.  See
  * https://www.freertos.org/Static_Vs_Dynamic_Memory_Allocation.html. */
-#define configSUPPORT_DYNAMIC_ALLOCATION             1
+/* ★ 本工程设为 0: 全部对象静态分配 (xTaskCreateStatic),
+ *   任务栈/TCB 都是编译期确定的静态数组。
+ *   好处: 无堆碎片、无运行时分配失败路径、内存占用可在链接期核对。
+ *   连带可以不编译 heap_4.c (省掉 ucHeap[15360] 这块静态数组)。 */
+#define configSUPPORT_DYNAMIC_ALLOCATION             0
 
 /* Sets the total size of the FreeRTOS heap, in bytes, when heap_1.c, heap_2.c
  * or heap_4.c are included in the build.  This value is defaulted to 4096 bytes but
@@ -406,12 +415,19 @@
  * number of the failing assert (for example, "vAssertCalled( __FILE__, __LINE__ )"
  * or it can simple disable interrupts and sit in a loop to halt all execution
  * on the failing line for viewing in a debugger. */
+/* ★ 本工程改为上报到屏幕: 原本是 `taskDISABLE_INTERRUPTS(); for(;;);`,
+ * 那样和栈溢出钩子的症状一模一样 (LED 冻结 + 屏幕不刷), 分不出是哪种。
+ * 现在两者分别画屏 (见 App/src/app.c 的 App_AssertFail / App_StackOverflow),
+ * 画完再关中断死循环。
+ *
+ * 这里只做前置声明: FreeRTOSConfig.h 被 FreeRTOS.h 包含, 而 app.h 又包含
+ * FreeRTOS.h, 不能反过来 include app.h (会成环)。 */
+void App_AssertFail( const char *file, int line );
+
 #define configASSERT( x )         \
     if( ( x ) == 0 )              \
     {                             \
-        taskDISABLE_INTERRUPTS(); \
-        for( ; ; )                \
-        ;                         \
+        App_AssertFail( __FILE__, __LINE__ ); \
     }
 
 /******************************************************************************/

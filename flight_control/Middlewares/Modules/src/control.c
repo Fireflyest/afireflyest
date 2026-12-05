@@ -143,11 +143,11 @@ PID_t pidRoll, pidPitch, pidYaw, pidHeight;
 PID_t pidRateRoll, pidRatePitch, pidRateYaw;
 
 /* 基础 */
-/* 基础油门 (%): 星环架调参基准 = 30。
+/* 基础油门 (%): 实机起飞/悬停需 ~80。
  * 注: 电机推力 ∝ 转速², 所以“每1%差动产生的力矩” ∝ 工作油门 ——
- * 油门从30提到45 等于回路增益×1.5~2, 同一套 PID 会过增益振荡;
- * 反之油门太低则控制变软。调参请在打算悬停的油门附近调。*/
-uint8_t baseThrottle = 30;
+ * 油门从30提到80 等于回路增益×2~3, 同一套姿态/速率 PID 会过增益振荡;
+ * 提高 baseThrottle 后需复调角度环/速率环增益。*/
+uint8_t baseThrottle = 80;
 
     /* 外环 → 内环的共享变量 (volatile, 中断保护) */
 __IO float rateSetRoll = 0.0f;
@@ -689,14 +689,14 @@ void Control_Init(void) {
     /* ── 星环架参数集 (支点在重心, 对象=双积分器, 最接近真实飞行) ──
      * 注: yaw 目前在控制环里被关闭 (ControlAttitude_Loop / ControlMotor_Loop
      *     里置 0), 参数保留待恢复; 混控 yawCtrl 取反仍生效 */
-    PID_Init(&pidRoll, 2.9f, 0.01f, 0.0f, -40.0f, 40.0f, 0.03f, -PID_OUT_UNLIMITED, PID_OUT_UNLIMITED, 1.0f);
+    PID_Init(&pidRoll, 2.76f, 0.01f, 0.001f, -40.0f, 40.0f, 0.03f, -PID_OUT_UNLIMITED, PID_OUT_UNLIMITED, 1.0f);
     /* Pitch 复制 Roll 参数 (单轴 pitch 测试) */
-    PID_Init(&pidPitch, 2.8f, 0.01f, 0.001f, -40.0f, 40.0f, 0.03f, -PID_OUT_UNLIMITED, PID_OUT_UNLIMITED, 1.0f);
+    PID_Init(&pidPitch, 2.76f, 0.01f, 0.001f, -40.0f, 40.0f, 0.03f, -PID_OUT_UNLIMITED, PID_OUT_UNLIMITED, 1.0f);
     PID_Init(&pidYaw, 1.5f, 0.05f, 0.0f, -12.0f, 12.0f, 0.02f, -PID_OUT_UNLIMITED, PID_OUT_UNLIMITED, 1.0f);
 
-    PID_Init(&pidRateRoll, 0.32f, 0.005f, 0.0f, -30.0f, 30.0f, 0.02f, -PID_OUT_UNLIMITED, PID_OUT_UNLIMITED, 1.0f);
+    PID_Init(&pidRateRoll, 0.30f, 0.005f, 0.0f, -30.0f, 30.0f, 0.02f, -PID_OUT_UNLIMITED, PID_OUT_UNLIMITED, 1.0f);
     /* Pitch 复制 Roll 参数 (单轴 pitch 测试) */
-    PID_Init(&pidRatePitch, 0.32f, 0.005f, 0.0f, -30.0f, 30.0f, 0.02f, -PID_OUT_UNLIMITED, PID_OUT_UNLIMITED, 1.0f);
+    PID_Init(&pidRatePitch, 0.30f, 0.005f, 0.0f, -30.0f, 30.0f, 0.02f, -PID_OUT_UNLIMITED, PID_OUT_UNLIMITED, 1.0f);
     PID_Init(&pidRateYaw, 0.15f, 0.05f, 0.0f, -15.0f, 15.0f, 0.01f, -PID_OUT_UNLIMITED, PID_OUT_UNLIMITED, 1.0f);
 }
 
